@@ -1611,20 +1611,51 @@ enum smc_status_t {
 	ST_RETRY,
 };
 
-static long wait_event_internal(struct pending_entry *pe, struct timeout_step_t *step)
+/*
+ * Multi-TA interleaving fix.
+ *
+ * A TEE reply that belongs to another cmd_index does not wake this waiter, so
+ * with a single long sleep (RESLEEP_TIMEOUT = 15s) the completed command is
+ * only noticed after up to 15s. During that window the SSA agent request stays
+ * unanswered, cadaemon serialises all other TEEC calls behind it and every TA
+ * sharing secure storage is blocked (which in turn trips useriam's watchdog).
+ *
+ * Wait in short slices and re-check our own command between slices, so the
+ * completion is detected within WAIT_POLL_MS without changing any wakeup or
+ * locking path. Returning non-zero makes the caller treat it as a normal
+ * wakeup and re-check its command state.
+ */
+#define WAIT_POLL_MS 200
+
+static long wait_event_internal(struct pending_entry *pe, struct timeout_step_t *step, uint32_t cmd_index)
 {
-	if (!current->mm) {
-		/*
-		 * smc svc thread need freezable, to solve the problem:
-		 * When the system is in hibernation, the TEE image needs
-		 * to be backed up in some scenarios, all smc cmds are not allowed to enter tee
-		 */
-		return wait_event_freezable_timeout(pe->wq, atomic_read(&pe->run),
-				step->steps[step->cur]);
-	} else {
-		return wait_event_timeout(pe->wq, atomic_read(&pe->run),
-				step->steps[step->cur]);
+	unsigned long remaining = step->steps[step->cur];
+	unsigned long poll = (unsigned long)msecs_to_jiffies(WAIT_POLL_MS);
+	long ret;
+
+	if (poll == 0)
+		poll = 1;
+
+	while (remaining > 0) {
+		unsigned long slice = remaining > poll ? poll : remaining;
+
+		if (!current->mm) {
+			/*
+			 * smc svc thread need freezable, to solve the problem:
+			 * When the system is in hibernation, the TEE image needs
+			 * to be backed up in some scenarios, all smc cmds are not allowed to enter tee
+			 */
+			ret = wait_event_freezable_timeout(pe->wq, atomic_read(&pe->run), slice);
+		} else {
+			ret = wait_event_timeout(pe->wq, atomic_read(&pe->run), slice);
+		}
+		if (ret)
+			return ret;
+		if (is_cmd_working_done(cmd_index))
+			return 1;
+		remaining -= slice;
 	}
+	return 0;
 }
 static enum pending_t proc_ta_pending(struct pending_entry *pe,
 	struct timeout_step_t *step, uint64_t pending_args, uint32_t cmd_index,
@@ -1646,7 +1677,7 @@ static enum pending_t proc_ta_pending(struct pending_entry *pe,
 resleep:
 	cur_timeout = jiffies_to_msecs(step->steps[step->cur]);
 	tee_trace_add_event(SMC_SLEEP, 0);
-	if (wait_event_internal(pe, step) == 0) {
+	if (wait_event_internal(pe, step, cmd_index) == 0) {
 		if (step->cur < (step->size - 1)) {
 			step->cur++;
 			/*
